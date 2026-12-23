@@ -647,6 +647,32 @@ impl Engine {
     }
 
     #[inline(always)]
+    fn bucket_unchanged(&self, bucket_slot: u32, expected: &Bucket) -> bool {
+        self.mmap
+            .read_optimistic_val::<Bucket>(bucket_slot as usize)
+            .map(|cur| cur == *expected)
+            .unwrap_or(false)
+    }
+
+    #[inline(always)]
+    fn locate_databuf_slot_occ(
+        &self,
+        pool_hop: u32,
+        bucket_slot: u32,
+        expected: &Bucket,
+    ) -> TurboResult<Option<u32>> {
+        match self.locate_databuf_slot(pool_hop) {
+            Ok(slot) => Ok(Some(slot)),
+            Err(TurboError::CorruptedHeader(_))
+                if !self.bucket_unchanged(bucket_slot, expected) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[inline(always)]
     fn store_active_dbuf_hint(&self, hop: u32, slot: u32) {
         self.active_dbuf_hint_pair.store(pack_hop_slot(hop, slot), Ordering::Relaxed);
         self.active_dbuf_hint.store(hop, Ordering::Release);
@@ -1249,7 +1275,7 @@ impl Engine {
         let req = DBuf::required_kv_buffers(key.len(), val.len());
         let hash = hash_kv_key(key);
 
-        for attempt in 0..OCC_MAX_RETRIES {
+        'occ: for attempt in 0..OCC_MAX_RETRIES {
             let (parent_slot, parent_child_idx, bucket_slot, depth) =
                 self.traverse_to_leaf(hash)?;
 
@@ -1266,13 +1292,26 @@ impl Engine {
 
                     let (old_pool_hop, old_local_idx) =
                         DBuf::decompose_buf_idx(old_entry.buf_idx());
-                    let old_dbuf_slot = self.locate_databuf_slot(old_pool_hop)? as usize;
+                    let Some(old_dbuf_slot) =
+                        self.locate_databuf_slot_occ(old_pool_hop, bucket_slot, &bucket)?
+                    else {
+                        Self::occ_backoff(attempt);
+                        continue 'occ;
+                    };
+                    let old_dbuf_slot = old_dbuf_slot as usize;
                     let orig_old_dbuf =
                         self.mmap.read_exact::<DBuf, _, _>(old_dbuf_slot, |d| *d)?;
                     let old_klen = orig_old_dbuf.read_header_klen(old_local_idx).unwrap_or(0);
                     let old_vlen = orig_old_dbuf
                         .read_header_vlen_or_adjarr_index(old_local_idx)
                         .unwrap_or(0) as usize;
+                    if !self.bucket_unchanged(bucket_slot, &bucket)
+                        || old_klen != key.len()
+                        || old_vlen > MAX_VAL_LEN
+                    {
+                        Self::occ_backoff(attempt);
+                        continue 'occ;
+                    }
                     let old_req = DBuf::required_kv_buffers(old_klen, old_vlen);
 
                     let target_global_buf: u32;
@@ -1350,7 +1389,13 @@ impl Engine {
                                 Vec::with_capacity((old_end_pool - old_start_pool + 1) as usize);
 
                             for p in old_start_pool..=old_end_pool {
-                                let slot = self.locate_databuf_slot(p)? as usize;
+                                let Some(slot) =
+                                    self.locate_databuf_slot_occ(p, bucket_slot, &bucket)?
+                                else {
+                                    Self::occ_backoff(attempt);
+                                    continue 'occ;
+                                };
+                                let slot = slot as usize;
                                 let orig = self.mmap.read_exact::<DBuf, _, _>(slot, |d| *d)?;
                                 pools.push((slot, orig, orig));
                             }
@@ -1401,7 +1446,13 @@ impl Engine {
                             let mut remaining_free = old_req;
 
                             for p in old_start_pool..=old_end_pool {
-                                let slot = self.locate_databuf_slot(p)? as usize;
+                                let Some(slot) =
+                                    self.locate_databuf_slot_occ(p, bucket_slot, &bucket)?
+                                else {
+                                    Self::occ_backoff(attempt);
+                                    continue 'occ;
+                                };
+                                let slot = slot as usize;
                                 let orig = self.mmap.read_exact::<DBuf, _, _>(slot, |d| *d)?;
 
                                 let mut mutated = orig;
@@ -1663,7 +1714,7 @@ impl Engine {
 
         let hash = hash_kv_key(key);
 
-        for attempt in 0..OCC_MAX_RETRIES {
+        'occ: for attempt in 0..OCC_MAX_RETRIES {
             let (_, _, bucket_slot, _depth) = self.traverse_to_leaf(hash)?;
             let bucket: Bucket = self.mmap.read_optimistic_val::<Bucket>(bucket_slot as usize)?;
 
@@ -1674,11 +1725,24 @@ impl Engine {
                 Some(target_entry_idx) => {
                     let entry = bucket.entry(target_entry_idx);
                     let (pool_hop, local_idx) = DBuf::decompose_buf_idx(entry.buf_idx());
-                    let dbuf_slot = self.locate_databuf_slot(pool_hop)? as usize;
+                    let Some(dbuf_slot) =
+                        self.locate_databuf_slot_occ(pool_hop, bucket_slot, &bucket)?
+                    else {
+                        Self::occ_backoff(attempt);
+                        continue 'occ;
+                    };
+                    let dbuf_slot = dbuf_slot as usize;
                     let orig_dbuf = self.mmap.read_exact::<DBuf, _, _>(dbuf_slot, |d| *d)?;
                     let klen = orig_dbuf.read_header_klen(local_idx).unwrap_or(0);
                     let vlen =
                         orig_dbuf.read_header_vlen_or_adjarr_index(local_idx).unwrap_or(0) as usize;
+                    if !self.bucket_unchanged(bucket_slot, &bucket)
+                        || klen != key.len()
+                        || vlen > MAX_VAL_LEN
+                    {
+                        Self::occ_backoff(attempt);
+                        continue 'occ;
+                    }
                     let req = DBuf::required_kv_buffers(klen, vlen);
 
                     let mut changes: Vec<(usize, Slot, Slot)> = Vec::new();
@@ -1702,7 +1766,13 @@ impl Engine {
 
                         let mut remaining = req;
                         for p in start_pool..=end_pool {
-                            let dbuf_slot = self.locate_databuf_slot(p)? as usize;
+                            let Some(dbuf_slot) =
+                                self.locate_databuf_slot_occ(p, bucket_slot, &bucket)?
+                            else {
+                                Self::occ_backoff(attempt);
+                                continue 'occ;
+                            };
+                            let dbuf_slot = dbuf_slot as usize;
                             let orig_dbuf =
                                 self.mmap.read_exact::<DBuf, _, _>(dbuf_slot, |d| *d)?;
 
@@ -2344,7 +2414,7 @@ impl Engine {
 
         let hash = hash_list_key(key);
 
-        for attempt in 0..OCC_MAX_RETRIES {
+        'occ: for attempt in 0..OCC_MAX_RETRIES {
             let (_, _, bucket_slot, _depth) = self.traverse_to_leaf(hash)?;
             let bucket = self.mmap.read_exact::<Bucket, _, _>(bucket_slot as usize, |b| *b)?;
 
@@ -2394,12 +2464,28 @@ impl Engine {
 
             let (item_pool_hop, item_local_idx) = DBuf::decompose_buf_idx(popped_entry.buf_idx());
 
-            let item_dbuf_slot = self.locate_databuf_slot(item_pool_hop)? as usize;
+            let Some(item_dbuf_slot) =
+                self.locate_databuf_slot_occ(item_pool_hop, bucket_slot, &bucket)?
+            else {
+                Self::occ_backoff(attempt);
+                continue 'occ;
+            };
+            let item_dbuf_slot = item_dbuf_slot as usize;
             let orig_item_dbuf = self.mmap.read_exact::<DBuf, _, _>(item_dbuf_slot, |d| *d)?;
 
-            let vlen = orig_item_dbuf
-                .read_list_vlen(item_local_idx)
-                .map_err(|_| TurboError::CorruptedPayload("List item invalid index"))?;
+            let vlen = match orig_item_dbuf.read_list_vlen(item_local_idx) {
+                Ok(v) => v,
+                Err(_) if !self.bucket_unchanged(bucket_slot, &bucket) => {
+                    Self::occ_backoff(attempt);
+                    continue 'occ;
+                }
+                Err(_) => return Err(TurboError::CorruptedPayload("List item invalid index")),
+            };
+
+            if !self.bucket_unchanged(bucket_slot, &bucket) || vlen > MAX_VAL_LEN {
+                Self::occ_backoff(attempt);
+                continue 'occ;
+            }
 
             let req_item = DBuf::required_list_val_buffers(vlen);
 
@@ -2415,7 +2501,11 @@ impl Engine {
                 let mut dbufs = Vec::with_capacity((end_pool - start_pool + 1) as usize);
                 dbufs.push(orig_item_dbuf);
                 for p in (start_pool + 1)..=end_pool {
-                    let slot = self.locate_databuf_slot(p)? as usize;
+                    let Some(slot) = self.locate_databuf_slot_occ(p, bucket_slot, &bucket)? else {
+                        Self::occ_backoff(attempt);
+                        continue 'occ;
+                    };
+                    let slot = slot as usize;
                     let next_dbuf = self.mmap.read_exact::<DBuf, _, _>(slot, |d| *d)?;
                     dbufs.push(next_dbuf);
                 }
@@ -2434,7 +2524,11 @@ impl Engine {
                     (popped_entry.buf_idx() + (req_item as u32) - 1) / (DBUF_BUF_COUNT as u32);
                 let mut remaining = req_item;
                 for p in start_pool..=end_pool {
-                    let slot = self.locate_databuf_slot(p)? as usize;
+                    let Some(slot) = self.locate_databuf_slot_occ(p, bucket_slot, &bucket)? else {
+                        Self::occ_backoff(attempt);
+                        continue 'occ;
+                    };
+                    let slot = slot as usize;
                     let orig_dbuf = if p == start_pool {
                         orig_item_dbuf
                     } else {
@@ -2944,7 +3038,7 @@ impl Engine {
 
         let hash = hash_list_key(key);
 
-        for attempt in 0..OCC_MAX_RETRIES {
+        'occ: for attempt in 0..OCC_MAX_RETRIES {
             let (_, _, bucket_slot, _depth) = self.traverse_to_leaf(hash)?;
             let bucket = self.mmap.read_exact::<Bucket, _, _>(bucket_slot as usize, |b| *b)?;
 
@@ -2967,7 +3061,12 @@ impl Engine {
                     let mut remaining_key = req_key;
 
                     for p in key_start_pool..=key_end_pool {
-                        let slot = self.locate_databuf_slot(p)? as usize;
+                        let Some(slot) = self.locate_databuf_slot_occ(p, bucket_slot, &bucket)?
+                        else {
+                            Self::occ_backoff(attempt);
+                            continue 'occ;
+                        };
+                        let slot = slot as usize;
                         let orig = self.mmap.read_exact::<DBuf, _, _>(slot, |d| *d)?;
                         let mut mutated = orig;
                         let p_local = if p == key_start_pool { key_local_idx } else { 0 };
@@ -2998,8 +3097,16 @@ impl Engine {
                             if !item_e.is_empty() {
                                 let (item_pool_hop, item_local_idx) =
                                     DBuf::decompose_buf_idx(item_e.buf_idx());
-                                let item_start_slot =
-                                    self.locate_databuf_slot(item_pool_hop)? as usize;
+                                let Some(item_start_slot) = self.locate_databuf_slot_occ(
+                                    item_pool_hop,
+                                    bucket_slot,
+                                    &bucket,
+                                )?
+                                else {
+                                    Self::occ_backoff(attempt);
+                                    continue 'occ;
+                                };
+                                let item_start_slot = item_start_slot as usize;
 
                                 let first_dbuf = if let Some((_, mut_d)) =
                                     touched_dbufs.get(&item_start_slot)
@@ -3010,6 +3117,12 @@ impl Engine {
                                 };
 
                                 let vlen = first_dbuf.read_list_vlen(item_local_idx).unwrap_or(0);
+                                if !self.bucket_unchanged(bucket_slot, &bucket)
+                                    || vlen > MAX_VAL_LEN
+                                {
+                                    Self::occ_backoff(attempt);
+                                    continue 'occ;
+                                }
                                 let req_item = DBuf::required_list_val_buffers(vlen);
 
                                 let item_start_pool = item_pool_hop;
@@ -3018,7 +3131,13 @@ impl Engine {
                                 let mut remaining_item = req_item;
 
                                 for p in item_start_pool..=item_end_pool {
-                                    let slot = self.locate_databuf_slot(p)? as usize;
+                                    let Some(slot) =
+                                        self.locate_databuf_slot_occ(p, bucket_slot, &bucket)?
+                                    else {
+                                        Self::occ_backoff(attempt);
+                                        continue 'occ;
+                                    };
+                                    let slot = slot as usize;
                                     let p_local =
                                         if p == item_start_pool { item_local_idx } else { 0 };
                                     let count =

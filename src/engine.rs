@@ -19,6 +19,8 @@ use crate::list::ListEntryRef;
 use crate::meta::Metadata;
 use crate::node::Node;
 use crate::ticket::TurboTicket;
+use frozen_core::ack::{AckTicket, Completion};
+use frozen_core::error::FrozenError;
 use frozen_core::memmap::{MemMap, MemMapCfg, PageSize};
 use std::sync::{
     Mutex,
@@ -206,6 +208,16 @@ pub(crate) struct DbufSpanPlan {
     pub(crate) pools: Vec<(usize, DBuf, DBuf)>,
 }
 
+#[inline(always)]
+fn pack_hop_slot(hop: u32, slot: u32) -> u64 {
+    ((hop as u64) << 32) | (slot as u64)
+}
+
+#[inline(always)]
+fn unpack_hop_slot(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+}
+
 #[derive(Debug)]
 pub(crate) struct Engine {
     mmap: MemMap<Slot>,
@@ -214,6 +226,8 @@ pub(crate) struct Engine {
     total_entries: AtomicU64,
     free_slot_marker: AtomicU32,
     active_dbuf_hint: AtomicU32,
+    active_dbuf_hint_pair: AtomicU64,
+    dbuf_tail_hint: AtomicU64,
     sys_page_size: PageSize,
     dbuf_slot_cache: Option<DBufSlotCache>,
     root_node: RootNodeCache,
@@ -248,6 +262,8 @@ impl Engine {
             total_entries: AtomicU64::new(0),
             free_slot_marker: AtomicU32::new(INITIAL_FREE_SLOT_MARKER),
             active_dbuf_hint: AtomicU32::new(0),
+            active_dbuf_hint_pair: AtomicU64::new(pack_hop_slot(0, DATABUF_HEAD_SLOT)),
+            dbuf_tail_hint: AtomicU64::new(pack_hop_slot(0, DATABUF_HEAD_SLOT)),
             sys_page_size: page_size,
             dbuf_slot_cache: if cfg.lookup_cache { Some(DBufSlotCache::new()) } else { None },
             root_node: RootNodeCache::new(std::ptr::null_mut()),
@@ -354,6 +370,8 @@ impl Engine {
             total_entries: AtomicU64::new(meta.total_entries),
             free_slot_marker: AtomicU32::new(meta.free_slot_marker),
             active_dbuf_hint: AtomicU32::new(0),
+            active_dbuf_hint_pair: AtomicU64::new(pack_hop_slot(0, DATABUF_HEAD_SLOT)),
+            dbuf_tail_hint: AtomicU64::new(pack_hop_slot(0, DATABUF_HEAD_SLOT)),
             sys_page_size,
             dbuf_slot_cache: if cfg.lookup_cache { Some(DBufSlotCache::new()) } else { None },
             root_node: RootNodeCache::new(Box::into_raw(Box::new(root_node))),
@@ -381,6 +399,12 @@ impl Engine {
             dbuf.set_next_dbuf_index(next_slot);
 
             let _ = self.mmap.write_exact::<DBuf, _, _>(pool_slot as usize, |d| *d = dbuf)?;
+        }
+
+        if INITIAL_DATABUF_POOLS > 0 {
+            let last_hop = (INITIAL_DATABUF_POOLS - 1) as u32;
+            let last_slot = DATABUF_HEAD_SLOT + last_hop * (DBUF_SLOTS as u32);
+            self.dbuf_tail_hint.store(pack_hop_slot(last_hop, last_slot), Ordering::Release);
         }
 
         let mut children = [0u32; NODE_CHILDREN];
@@ -474,7 +498,12 @@ impl Engine {
         Ok(())
     }
 
-    fn expand_databuf_locked(&self, tail_slot: usize, min_pools: usize) -> TurboResult<u32> {
+    fn expand_databuf_locked(
+        &self,
+        tail_slot: usize,
+        tail_hop: u32,
+        min_pools: usize,
+    ) -> TurboResult<u32> {
         let pool_count = std::cmp::max(4, 4 * min_pools);
         let needed_slots = (pool_count * DBUF_SLOTS) as u32;
 
@@ -494,7 +523,6 @@ impl Engine {
             d.set_next_dbuf_index(new_slot);
         })?;
 
-        let tail_hop = self.databuf_slot_to_hop(tail_slot as u32)?;
         if let Some(ref cache) = self.dbuf_slot_cache {
             for i in 0..pool_count {
                 let s = new_slot + (i * DBUF_SLOTS) as u32;
@@ -503,6 +531,10 @@ impl Engine {
                 cache.push(hop, s);
             }
         }
+
+        let last_new_hop = tail_hop + (pool_count as u32);
+        let last_new_slot = new_slot + ((pool_count - 1) * DBUF_SLOTS) as u32;
+        self.dbuf_tail_hint.store(pack_hop_slot(last_new_hop, last_new_slot), Ordering::Release);
 
         Ok(new_slot)
     }
@@ -602,15 +634,47 @@ impl Engine {
         Ok(adjarr)
     }
 
+    #[inline(always)]
+    fn store_active_dbuf_hint(&self, hop: u32, slot: u32) {
+        self.active_dbuf_hint_pair.store(pack_hop_slot(hop, slot), Ordering::Relaxed);
+        self.active_dbuf_hint.store(hop, Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn load_active_dbuf_hint(&self) -> (u32, u32) {
+        let hint_hop = self.active_dbuf_hint.load(Ordering::Acquire);
+        if hint_hop == 0 {
+            return (0, DATABUF_HEAD_SLOT);
+        }
+
+        let (pair_hop, pair_slot) =
+            unpack_hop_slot(self.active_dbuf_hint_pair.load(Ordering::Relaxed));
+        if pair_hop == hint_hop && pair_slot != 0 {
+            if let Some(ref cache) = self.dbuf_slot_cache {
+                cache.push(pair_hop, pair_slot);
+            }
+
+            return (pair_hop, pair_slot);
+        }
+
+        let start_slot = self.locate_databuf_slot(hint_hop).unwrap_or(DATABUF_HEAD_SLOT);
+        let start_hop = if start_slot == DATABUF_HEAD_SLOT { 0 } else { hint_hop };
+        if start_hop != 0 {
+            self.active_dbuf_hint_pair
+                .store(pack_hop_slot(start_hop, start_slot), Ordering::Relaxed);
+        }
+
+        (start_hop, start_slot)
+    }
+
     /// Ref: `DESIGN.md` §3.3
     pub(crate) fn find_free_databuf(
         &self,
         needed: usize,
         exclude_slots: &[usize],
     ) -> TurboResult<DbufAllocPlan> {
-        let hint_hop = self.active_dbuf_hint.load(Ordering::Relaxed);
-        let start_slot = self.locate_databuf_slot(hint_hop).unwrap_or(DATABUF_HEAD_SLOT) as usize;
-        let start_hop = if start_slot == (DATABUF_HEAD_SLOT as usize) { 0 } else { hint_hop };
+        let (start_hop, start_slot_u32) = self.load_active_dbuf_hint();
+        let start_slot = start_slot_u32 as usize;
 
         let mut curr = start_slot;
         let mut curr_hop = start_hop;
@@ -624,6 +688,10 @@ impl Engine {
                     self.mmap.read_exact::<DBuf, _, _>(curr, |d| d.next_dbuf_index() as usize)?;
 
                 if next != 0 {
+                    if let Some(ref cache) = self.dbuf_slot_cache {
+                        cache.push(curr_hop + 1, next as u32);
+                    }
+
                     curr = next;
                     curr_hop += 1;
                 } else {
@@ -651,7 +719,7 @@ impl Engine {
 
                 if let Some((local_idx, orig, mutated)) = alloc_opt {
                     if wrapped {
-                        self.active_dbuf_hint.store(curr_hop, Ordering::Relaxed);
+                        self.store_active_dbuf_hint(curr_hop, curr as u32);
                     }
 
                     return Ok(DbufAllocPlan {
@@ -664,8 +732,12 @@ impl Engine {
                 }
 
                 if next != 0 {
+                    if let Some(ref cache) = self.dbuf_slot_cache {
+                        cache.push(curr_hop + 1, next as u32);
+                    }
+
                     if !wrapped {
-                        self.active_dbuf_hint.store(curr_hop + 1, Ordering::Relaxed);
+                        self.store_active_dbuf_hint(curr_hop + 1, next as u32);
                     }
 
                     curr = next;
@@ -699,8 +771,12 @@ impl Engine {
                 .read_exact::<DBuf, _, _>(actual_tail, |d| d.next_dbuf_index() as usize)?;
 
             if next == 0 {
-                let _ = self.expand_databuf_locked(actual_tail, 1)?;
+                let _ = self.expand_databuf_locked(actual_tail, actual_tail_hop, 1)?;
                 continue;
+            }
+
+            if let Some(ref cache) = self.dbuf_slot_cache {
+                cache.push(actual_tail_hop + 1, next as u32);
             }
 
             actual_tail = next;
@@ -718,7 +794,7 @@ impl Engine {
                 })?;
 
                 if let Some((local_idx, orig, mutated)) = alloc_opt {
-                    self.active_dbuf_hint.store(actual_tail_hop, Ordering::Relaxed);
+                    self.store_active_dbuf_hint(actual_tail_hop, actual_tail as u32);
 
                     return Ok(DbufAllocPlan {
                         start_slot: actual_tail,
@@ -750,23 +826,40 @@ impl Engine {
         let needed_pools = needed.div_ceil(DBUF_BUF_COUNT);
         let _guard = self.growth_mutex.lock().unwrap_or_else(|e| e.into_inner());
 
-        let mut curr_hop = 0u32;
-        let mut curr_slot = DATABUF_HEAD_SLOT as usize;
+        let (hint_hop, hint_slot) = unpack_hop_slot(self.dbuf_tail_hint.load(Ordering::Acquire));
+        let (mut curr_hop, mut curr_slot) = if hint_slot != 0 {
+            (hint_hop, hint_slot as usize)
+        } else {
+            (0u32, DATABUF_HEAD_SLOT as usize)
+        };
 
-        loop {
-            let next =
-                self.mmap.read_exact::<DBuf, _, _>(curr_slot, |d| d.next_dbuf_index() as usize)?;
-            if next == 0 {
-                break;
+        let mut next =
+            match self.mmap.read_exact::<DBuf, _, _>(curr_slot, |d| d.next_dbuf_index() as usize) {
+                Ok(n) => n,
+                Err(_) => {
+                    curr_hop = 0;
+                    curr_slot = DATABUF_HEAD_SLOT as usize;
+                    self.mmap
+                        .read_exact::<DBuf, _, _>(curr_slot, |d| d.next_dbuf_index() as usize)?
+                }
+            };
+
+        while next != 0 {
+            if let Some(ref cache) = self.dbuf_slot_cache {
+                cache.push(curr_hop + 1, next as u32);
             }
 
             curr_slot = next;
             curr_hop += 1;
+            next =
+                self.mmap.read_exact::<DBuf, _, _>(curr_slot, |d| d.next_dbuf_index() as usize)?;
         }
+
+        self.dbuf_tail_hint.store(pack_hop_slot(curr_hop, curr_slot as u32), Ordering::Release);
 
         let new_start_hop = curr_hop + 1;
         let start_global_buf = new_start_hop * (DBUF_BUF_COUNT as u32);
-        let new_first_slot = self.expand_databuf_locked(curr_slot, needed_pools)?;
+        let new_first_slot = self.expand_databuf_locked(curr_slot, curr_hop, needed_pools)?;
 
         let mut remaining = needed;
         let mut p_slot = new_first_slot as usize;
@@ -787,11 +880,15 @@ impl Engine {
             }
         }
 
-        self.active_dbuf_hint.store(new_start_hop + (needed_pools as u32), Ordering::Relaxed);
+        if needed_pools > 0 {
+            self.store_active_dbuf_hint(new_start_hop + ((needed_pools - 1) as u32), p_slot as u32);
+        }
+
         Ok(DbufSpanPlan { start_global_buf, pools })
     }
 
     /// Ref: `DESIGN.md` §3.3
+    #[cfg(test)]
     pub(crate) fn databuf_slot_to_hop(&self, slot: u32) -> TurboResult<u32> {
         let mut curr = DATABUF_HEAD_SLOT;
         let mut hop = 0u32;
@@ -825,6 +922,12 @@ impl Engine {
             s.set(x);
             0x4B + (x % 0x33)
         })
+    }
+
+    #[inline]
+    fn is_occ_conflict(err: &FrozenError) -> bool {
+        // frozen_core memmap::ERRDOMAIN (0x10) + err::CAS (0x24)
+        err.domain == 0x10 && err.reason == 0x24
     }
 
     /// Ref: `DESIGN.md` §6
@@ -1337,6 +1440,15 @@ impl Engine {
                         }
                     }
 
+                    if changes.is_empty() {
+                        // identical overwrite produces no slot diff; skip tx.commit() since
+                        // frozen_core rejects empty transactions with err::INV
+                        let epoch = self.mmap.durable_epoch();
+                        let completion = std::sync::Arc::new(Completion::default());
+                        completion.mark_epoch_as_durable(epoch);
+                        return Ok(TurboTicket::new(AckTicket::new(epoch, completion)));
+                    }
+
                     changes.sort_by_key(|(s, _, _)| *s);
                     let mut tx = self.mmap.new_tx();
 
@@ -1348,10 +1460,11 @@ impl Engine {
 
                     match tx.commit() {
                         Ok(ticket) => return Ok(TurboTicket::new(ticket)),
-                        Err(_) => {
+                        Err(e) if Self::is_occ_conflict(&e) => {
                             Self::occ_backoff(attempt);
                             continue;
                         }
+                        Err(e) => return Err(TurboError::from(e)),
                     }
                 }
                 ProbeResult::Vacant(target_entry_idx) => {
@@ -1408,10 +1521,11 @@ impl Engine {
                             let _ = self.total_entries.fetch_add(1, Ordering::Relaxed);
                             return Ok(TurboTicket::new(ticket));
                         }
-                        Err(_) => {
+                        Err(e) if Self::is_occ_conflict(&e) => {
                             Self::occ_backoff(attempt);
                             continue;
                         }
+                        Err(e) => return Err(TurboError::from(e)),
                     }
                 }
                 ProbeResult::Full => {
@@ -1498,10 +1612,11 @@ impl Engine {
                             let _ = self.total_entries.fetch_add(1, Ordering::Relaxed);
                             return Ok(TurboTicket::new(ticket));
                         }
-                        Err(_) => {
+                        Err(e) if Self::is_occ_conflict(&e) => {
                             Self::occ_backoff(attempt);
                             continue;
                         }
+                        Err(e) => return Err(TurboError::from(e)),
                     }
                 }
             }
@@ -1604,10 +1719,11 @@ impl Engine {
                             let _ = self.total_entries.fetch_sub(1, Ordering::Relaxed);
                             return Ok(true);
                         }
-                        Err(_) => {
+                        Err(e) if Self::is_occ_conflict(&e) => {
                             Self::occ_backoff(attempt);
                             continue;
                         }
+                        Err(e) => return Err(TurboError::from(e)),
                     }
                 }
                 None => return Ok(false),
@@ -1776,10 +1892,11 @@ impl Engine {
 
                     match tx.commit() {
                         Ok(ticket) => return Ok(TurboTicket::new(ticket)),
-                        Err(_) => {
+                        Err(e) if Self::is_occ_conflict(&e) => {
                             Self::occ_backoff(attempt);
                             continue;
                         }
+                        Err(e) => return Err(TurboError::from(e)),
                     }
                 }
                 ProbeResult::Vacant(target_entry_idx) => {
@@ -1885,10 +2002,11 @@ impl Engine {
                             let _ = self.total_entries.fetch_add(1, Ordering::Relaxed);
                             return Ok(TurboTicket::new(ticket));
                         }
-                        Err(_) => {
+                        Err(e) if Self::is_occ_conflict(&e) => {
                             Self::occ_backoff(attempt);
                             continue;
                         }
+                        Err(e) => return Err(TurboError::from(e)),
                     }
                 }
                 ProbeResult::Full => {
@@ -2024,10 +2142,11 @@ impl Engine {
                             let _ = self.total_entries.fetch_add(1, Ordering::Relaxed);
                             return Ok(TurboTicket::new(ticket));
                         }
-                        Err(_) => {
+                        Err(e) if Self::is_occ_conflict(&e) => {
                             Self::occ_backoff(attempt);
                             continue;
                         }
+                        Err(e) => return Err(TurboError::from(e)),
                     }
                 }
             }
@@ -2345,10 +2464,11 @@ impl Engine {
 
             match tx.commit() {
                 Ok(_) => return Ok(Some(val_bytes)),
-                Err(_) => {
+                Err(e) if Self::is_occ_conflict(&e) => {
                     Self::occ_backoff(attempt);
                     continue;
                 }
+                Err(e) => return Err(TurboError::from(e)),
             }
         }
 
@@ -2928,10 +3048,11 @@ impl Engine {
                             let _ = self.total_entries.fetch_sub(1, Ordering::Relaxed);
                             return Ok(true);
                         }
-                        Err(_) => {
+                        Err(e) if Self::is_occ_conflict(&e) => {
                             Self::occ_backoff(attempt);
                             continue;
                         }
+                        Err(e) => return Err(TurboError::from(e)),
                     }
                 }
                 None => return Ok(false),
@@ -3187,7 +3308,13 @@ mod tests {
             DATABUF_HEAD_SLOT + ((INITIAL_DATABUF_POOLS - 1) as u32) * (DBUF_SLOTS as u32);
         let new_slot = {
             let _guard = engine.growth_mutex.lock().unwrap();
-            let s = engine.expand_databuf_locked(last_init_slot as usize, 1).unwrap();
+            let s = engine
+                .expand_databuf_locked(
+                    last_init_slot as usize,
+                    (INITIAL_DATABUF_POOLS - 1) as u32,
+                    1,
+                )
+                .unwrap();
             let new_hop = engine.databuf_slot_to_hop(s).unwrap();
             engine.active_dbuf_hint.store(new_hop, Ordering::Relaxed);
             s
@@ -3809,5 +3936,22 @@ mod tests {
 
         let engine = std::sync::Arc::try_unwrap(engine).unwrap();
         engine.delete().unwrap();
+    }
+
+    #[test]
+    fn ok_is_occ_conflict_exact_match() {
+        use frozen_core::error::ErrCode;
+
+        let cas = FrozenError::unbound(0x10, ErrCode::new(0x24, "cas"), "");
+        let inv = FrozenError::unbound(0x10, ErrCode::new(0x18, "inv"), "");
+        let hcf = FrozenError::unbound(0x10, ErrCode::new(0x02, "hcf"), "");
+        let other_domain = FrozenError::unbound(0x11, ErrCode::new(0x24, "cas"), "");
+        let other_both = FrozenError::unbound(0x01, ErrCode::new(0x01, "other"), "");
+
+        assert!(Engine::is_occ_conflict(&cas));
+        assert!(!Engine::is_occ_conflict(&inv));
+        assert!(!Engine::is_occ_conflict(&hcf));
+        assert!(!Engine::is_occ_conflict(&other_domain));
+        assert!(!Engine::is_occ_conflict(&other_both));
     }
 }

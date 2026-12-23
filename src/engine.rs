@@ -476,7 +476,19 @@ impl Engine {
             None => return Err(TurboError::DatabaseFull),
         };
         let needed_pages = needed_bytes.div_ceil(page_bytes);
-        let growth_pages = needed_pages.div_ceil(quantum_pages) * quantum_pages;
+        let aligned_needed_pages = needed_pages.div_ceil(quantum_pages) * quantum_pages;
+
+        // 1.5x geometric growth capped at 64 MiB per step, aligned to quantum_pages.
+        const MAX_GROW_BYTES: usize = 0x0400_0000;
+        let curr_pages = curr_len / page_bytes;
+        let cap_pages = MAX_GROW_BYTES / page_bytes;
+        let geo_pages = (curr_pages / 2).min(cap_pages);
+        let geo_growth_pages =
+            aligned_needed_pages.max(geo_pages).div_ceil(quantum_pages) * quantum_pages;
+        let growth_pages = match geo_growth_pages.checked_mul(page_bytes) {
+            Some(b) if curr_len.saturating_add(b) <= MAX_DB_LEN => geo_growth_pages,
+            _ => aligned_needed_pages,
+        };
         let added_bytes = match growth_pages.checked_mul(page_bytes) {
             Some(b) => b,
             None => return Err(TurboError::DatabaseFull),
@@ -504,7 +516,7 @@ impl Engine {
         tail_hop: u32,
         min_pools: usize,
     ) -> TurboResult<u32> {
-        let pool_count = std::cmp::max(4, 4 * min_pools);
+        let pool_count = if min_pools > 1 { min_pools } else { 4 };
         let needed_slots = (pool_count * DBUF_SLOTS) as u32;
 
         let new_slot = self.alloc_uniform_slots_locked(needed_slots)?;
@@ -885,6 +897,24 @@ impl Engine {
         }
 
         Ok(DbufSpanPlan { start_global_buf, pools })
+    }
+
+    /// Syncs a monotonic `0 -> next` link written by `expand_databuf_locked`
+    /// into a held pool snapshot so CAS does not conflict on the chain pointer.
+    fn sync_dbuf_next_link(
+        &self,
+        slot: usize,
+        orig: &mut DBuf,
+        mutated: &mut DBuf,
+    ) -> TurboResult<()> {
+        if orig.next_dbuf_index() == 0 {
+            let live_next = self.mmap.read_exact::<DBuf, _, _>(slot, |d| d.next_dbuf_index())?;
+            if live_next != 0 {
+                orig.set_next_dbuf_index(live_next);
+                mutated.set_next_dbuf_index(live_next);
+            }
+        }
+        Ok(())
     }
 
     /// Ref: `DESIGN.md` §3.3
@@ -1758,6 +1788,10 @@ impl Engine {
                     }
 
                     let mut item_plan = self.find_free_databuf_span(req_item, &[])?;
+                    if item_plan.start_global_buf == 0 {
+                        item_plan =
+                            self.find_free_databuf_span(req_item, &[DATABUF_HEAD_SLOT as usize])?;
+                    }
                     let mut mutated_refs: Vec<DBuf> =
                         item_plan.pools.iter().map(|(_, _, m)| *m).collect();
 
@@ -1910,6 +1944,16 @@ impl Engine {
                     let key_slots: Vec<usize> = key_plan.pools.iter().map(|(s, _, _)| *s).collect();
 
                     let mut item_plan = self.find_free_databuf_span(req_item, &key_slots)?;
+                    if item_plan.start_global_buf == 0 {
+                        let mut excl = key_slots.clone();
+                        excl.push(DATABUF_HEAD_SLOT as usize);
+                        item_plan = self.find_free_databuf_span(req_item, &excl)?;
+                    }
+                    if let Some((last_slot, last_orig, _)) = key_plan.pools.last_mut()
+                        && let Some(last_mut) = key_mutated_refs.last_mut()
+                    {
+                        self.sync_dbuf_next_link(*last_slot, last_orig, last_mut)?;
+                    }
                     let mut item_mutated_refs: Vec<DBuf> =
                         item_plan.pools.iter().map(|(_, _, m)| *m).collect();
 
@@ -2024,6 +2068,16 @@ impl Engine {
                     let key_slots: Vec<usize> = key_plan.pools.iter().map(|(s, _, _)| *s).collect();
 
                     let mut item_plan = self.find_free_databuf_span(req_item, &key_slots)?;
+                    if item_plan.start_global_buf == 0 {
+                        let mut excl = key_slots.clone();
+                        excl.push(DATABUF_HEAD_SLOT as usize);
+                        item_plan = self.find_free_databuf_span(req_item, &excl)?;
+                    }
+                    if let Some((last_slot, last_orig, _)) = key_plan.pools.last_mut()
+                        && let Some(last_mut) = key_mutated_refs.last_mut()
+                    {
+                        self.sync_dbuf_next_link(*last_slot, last_orig, last_mut)?;
+                    }
                     let mut item_mutated_refs: Vec<DBuf> =
                         item_plan.pools.iter().map(|(_, _, m)| *m).collect();
 

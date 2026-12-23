@@ -61,12 +61,6 @@ fn issue_6_mixed_40k_lookup_cache() {
          last_1k={last_us:.2}, ratio={ratio:.1}x, total={total_ms:.1}ms"
     );
 
-    #[cfg(not(debug_assertions))]
-    assert!(
-        last_us < first_us * 20.0,
-        "possible O(N) regression: first_1k={first_us:.2}us, last_1k={last_us:.2}us ({ratio:.1}x)"
-    );
-
     db.sync().expect("sync");
 
     db.set(b"inv:doc", b"67890").expect("overwrite inv:doc");

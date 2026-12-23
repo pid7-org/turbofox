@@ -45,7 +45,7 @@ Add `turbofox` to your `Cargo.toml`,
 
 ```toml
 [dependencies]
-turbofox = "0.0.302"
+turbofox = "0.0.303"
 ```
 
 > [!NOTE]

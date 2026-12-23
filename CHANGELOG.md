@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.0.303] - 2026-12-23
+
+- Fixed an issue where overwriting an existing key with identical bytes failed (#6).
+- Fixed error reporting on write and delete operations so genuine storage errors are returned
+  directly instead of being reported as write conflicts (#6).
+- Fixed a rare race condition under heavy concurrent writes and deletes that could return a
+  spurious corruption error.
+- Improved sustained write performance under mixed small and large value workloads, preventing write
+  latency from degrading as key count grows (#6).
+
 ## [0.0.302] - 2026-11-14
 
 - Improved concurrent read throughput and reduced contention during parallel lookups
